@@ -3235,6 +3235,80 @@ async fn close_overlay_browser(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// ── F95zone sign-in window ─────────────────────────────────────────────────
+
+/// Closes the sign-in window (the modal's Cancel button).
+#[tauri::command]
+async fn f95_close_login_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("f95-login") {
+        let _ = window.close();
+    }
+    Ok(())
+}
+
+/// F95zone put Cloudflare Turnstile on its sign-in form, so a background reqwest POST is rejected
+/// with their generic error page before the credentials are checked. This opens the real form in a
+/// webview (the challenge is solved by the user), watches for the `xf_user` cookie and copies the
+/// whole f95zone session into the cookie jar the scrapers use.
+#[tauri::command]
+async fn f95_open_login_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("f95-login") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+
+    let url: url::Url = "https://f95zone.to/login/"
+        .parse()
+        .map_err(|e: url::ParseError| e.to_string())?;
+
+    let window = tauri::WebviewWindowBuilder::new(&app, "f95-login", tauri::WebviewUrl::External(url))
+        .title("Sign in to F95zone")
+        .inner_size(620.0, 820.0)
+        .min_inner_size(420.0, 560.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = window.set_focus();
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            let Some(window) = handle.get_webview_window("f95-login") else {
+                // Closed by the user before signing in.
+                return;
+            };
+            if std::time::Instant::now() > deadline {
+                let _ = window.close();
+                let _ = handle.emit("f95-login-state", false);
+                return;
+            }
+            let Ok(cookies) = window.cookies() else {
+                continue;
+            };
+            let pairs: Vec<(String, String)> = cookies
+                .iter()
+                .filter(|cookie| {
+                    cookie
+                        .domain()
+                        .map(|domain| domain.contains("f95zone"))
+                        .unwrap_or(false)
+                })
+                .map(|cookie| (cookie.name().to_string(), cookie.value().to_string()))
+                .collect();
+            if pairs.iter().any(|(name, _)| name == "xf_user") {
+                let imported = metadata::f95_import_webview_cookies(&pairs);
+                let _ = window.close();
+                let _ = handle.emit("f95-login-state", imported);
+                return;
+            }
+        }
+    });
+
+    Ok(())
+}
+
 // ── Instant Replay ─────────────────────────────────────────────────────────
 
 /// Encode the current replay buffer and save a clip.
@@ -9293,6 +9367,29 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_cli::init())
+        // F95's attachment CDN fails WebView2's Certificate Transparency check, so remote
+        // metadata images are fetched by Rust and served from the app origin.
+        .register_asynchronous_uri_scheme_protocol(
+            metadata::MEDIA_PROXY_SCHEME,
+            |_ctx, request, responder| {
+                let uri = request.uri().to_string();
+                tauri::async_runtime::spawn(async move {
+                    let response = match metadata::fetch_media_image(&uri).await {
+                        Ok((bytes, content_type)) => tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", content_type)
+                            .header("Cache-Control", "public, max-age=3600")
+                            .body(bytes),
+                        Err(_) => tauri::http::Response::builder()
+                            .status(502)
+                            .body(Vec::new()),
+                    };
+                    if let Ok(response) = response {
+                        responder.respond(response);
+                    }
+                });
+            },
+        )
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let payload = parse_external_cli_invocation(&argv);
             if payload.subcommand.is_none() {
@@ -9397,6 +9494,8 @@ pub fn run() {
             set_api_key,
             get_api_key,
             f95_login,
+            f95_open_login_window,
+            f95_close_login_window,
             f95_logout,
             f95_is_logged_in,
             dlsite_login,
@@ -9742,11 +9841,16 @@ pub fn run() {
             tray_builder.build(app)?;
             Ok(())
         })
-        // ── Minimize to tray instead of closing ───────────────────────────
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" {
+                    // The title-bar ✕ quits the launcher instead of leaving it hidden in the tray.
+                    window.app_handle().exit(0);
+                } else {
+                    // Helper windows (overlays, browser) hide so their state survives.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .run(tauri::generate_context!())

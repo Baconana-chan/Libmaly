@@ -1,5 +1,7 @@
 use crate::data_paths::app_data_root;
 use crate::vault;
+use reqwest::cookie::CookieStore as _;
+use reqwest::header::HeaderValue;
 use reqwest::Client;
 use reqwest_cookie_store::{CookieStore, CookieStoreMutex};
 use scraper::{Html, Selector};
@@ -115,6 +117,56 @@ fn save_cookies(store: &CookieStoreMutex) {
     }
 }
 
+/// F95zone put Cloudflare Turnstile on the sign-in form, so a plain form POST can no longer
+/// succeed: the site answers with its "Oops! We ran into some problems" page. The login is done
+/// in a real webview window instead and the resulting session cookies are copied into this jar.
+pub fn f95_import_webview_cookies(cookies: &[(String, String)]) -> bool {
+    let Ok(url) = reqwest::Url::parse("https://f95zone.to/") else {
+        return false;
+    };
+    let store = ensure_store();
+    let headers: Vec<HeaderValue> = cookies
+        .iter()
+        .filter(|(name, value)| {
+            !name.is_empty()
+                && !value.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                // cf_clearance is bound to the browser's TLS fingerprint, so replaying it from
+                // reqwest looks more suspicious than not sending it at all.
+                && name != "cf_clearance"
+        })
+        .filter_map(|(name, value)| {
+            HeaderValue::from_str(&format!(
+                "{name}={value}; Domain=.f95zone.to; Path=/; Secure"
+            ))
+            .ok()
+        })
+        .collect();
+    if headers.is_empty() {
+        return false;
+    }
+    store.set_cookies(&mut headers.iter(), &url);
+
+    let logged_in = f95_has_session();
+    if logged_in {
+        save_cookies(&store);
+    }
+    logged_in
+}
+
+/// True when the jar already carries a XenForo user cookie for f95zone.
+pub fn f95_has_session() -> bool {
+    let Ok(url) = reqwest::Url::parse("https://f95zone.to/") else {
+        return false;
+    };
+    ensure_store()
+        .cookies(&url)
+        .and_then(|value| value.to_str().ok().map(|s| s.contains("xf_user=")))
+        .unwrap_or(false)
+}
+
 fn ensure_store() -> Arc<CookieStoreMutex> {
     let mut guard = COOKIE_STORE.lock().unwrap();
     if guard.is_none() {
@@ -137,6 +189,74 @@ fn make_client(store: Arc<CookieStoreMutex>) -> Client {
 
 pub fn http() -> Client {
     make_client(ensure_store())
+}
+
+// ── Media proxy ────────────────────────────────────────────────────────────
+// WebView2 refuses F95's attachment CDN with ERR_CERTIFICATE_TRANSPARENCY_REQUIRED
+// (the CDN certificate does not satisfy Certificate Transparency), so remote F95
+// images are fetched here and served from the app's own origin instead.
+
+pub const MEDIA_PROXY_SCHEME: &str = "libmaly-media";
+
+fn media_url_is_proxyable(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "f95zone.to" || host.ends_with(".f95zone.to")
+}
+
+/// Decode the remote URL carried by a `libmaly-media` request.
+pub fn media_target_from_uri(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri).ok()?;
+    let target = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "u")
+        .map(|(_, value)| value.into_owned())?;
+    let target_url = url::Url::parse(&target).ok()?;
+    if !matches!(target_url.scheme(), "http" | "https") {
+        return None;
+    }
+    if media_url_is_proxyable(target_url.host_str()?) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn media_client() -> &'static Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+            )
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+pub async fn fetch_media_image(uri: &str) -> Result<(Vec<u8>, String), String> {
+    let target =
+        media_target_from_uri(uri).ok_or_else(|| "unsupported media request".to_string())?;
+    let response = media_client()
+        .get(&target)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
+        .unwrap_or_else(|| "image/jpeg".to_string());
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("image is too large".to_string());
+    }
+    Ok((bytes.to_vec(), content_type))
 }
 
 // ── Metadata struct ────────────────────────────────────────────────────────
@@ -557,8 +677,11 @@ pub fn get_scraper_health_snapshot() -> Vec<ScraperHealthDiagnostic> {
 
 // ── F95zone ────────────────────────────────────────────────────────────────
 
-/// Returns `(csrf_token, already_logged_in)`
-async fn f95_get_login_state() -> Result<(String, bool), String> {
+const F95_BROWSER_LOGIN_HINT: &str = "F95zone now requires a Cloudflare browser check on every sign-in. \
+     Use «Open sign-in window»: the session is imported automatically.";
+
+/// Returns `(csrf_token, already_logged_in, needs_browser_check)`.
+async fn f95_get_login_state() -> Result<(String, bool, bool), String> {
     let resp = http()
         .get("https://f95zone.to/login/")
         .send()
@@ -570,6 +693,9 @@ async fn f95_get_login_state() -> Result<(String, bool), String> {
 
     // If already logged in the page redirects / has no login form
     let already = !body.contains("name=\"login\"");
+    // Cloudflare Turnstile is injected as `js-xfts` + a `cf-turnstile-response` field; without a
+    // solved challenge the POST is rejected before the credentials are even looked at.
+    let needs_browser = body.contains("cf-turnstile") || body.contains("js-xfts");
 
     let token = {
         let sel = Selector::parse("input[name=_xfToken]").unwrap();
@@ -580,14 +706,17 @@ async fn f95_get_login_state() -> Result<(String, bool), String> {
             .to_string()
     };
 
-    Ok((token, already))
+    Ok((token, already, needs_browser))
 }
 
 #[tauri::command]
 pub async fn f95_login(username: String, password: String) -> Result<bool, String> {
-    let (token, already) = f95_get_login_state().await?;
+    let (token, already, needs_browser) = f95_get_login_state().await?;
     if already {
         return Ok(true);
+    }
+    if needs_browser {
+        return Err(F95_BROWSER_LOGIN_HINT.to_string());
     }
 
     let params = [
@@ -638,6 +767,9 @@ pub async fn f95_logout() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn f95_is_logged_in() -> Result<bool, String> {
+    if f95_has_session() {
+        return Ok(true);
+    }
     let resp = http()
         .get("https://f95zone.to/")
         .send()
@@ -1061,26 +1193,250 @@ fn text_of(doc: &Html, selector: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Extract `<b>Label</b>: value` blocks from the first post on F95zone.
+/// The value runs to the next line break; guest-only "log in to see links" walls are dropped.
 fn extract_field(html_text: &str, label: &str) -> Option<String> {
     let needle = format!("<b>{}</b>:", label);
     let idx = html_text.find(&needle)?;
     let after = &html_text[idx + needle.len()..];
-    // Take until the next <br>, <b> or end of excerpt
-    let end = after
-        .find("<br>")
-        .or_else(|| after.find("<b>"))
-        .unwrap_or(200.min(after.len()));
-    let raw = &after[..end];
-    // Strip all HTML tags
+    // Fields are separated by <br> in F95 opening posts. Never cut at <b>: the value
+    // itself may be bold (e.g. `<b>Developer</b>: <b>OKKSG</b>`).
+    let end = after.find("<br").unwrap_or_else(|| after.len().min(400));
+    let mut raw = &after[..end];
+    // Drop the guest placeholder so its sentence never becomes the value.
+    if let Some(pos) = raw.find("messageHide") {
+        let cut = raw[..pos].rfind('<').unwrap_or(0);
+        raw = &raw[..cut];
+    }
     let doc = Html::parse_fragment(raw);
-    let text = doc.root_element().text().collect::<String>();
-    let cleaned = text.trim().to_string();
+    let cleaned = collapse_ws(&doc.root_element().text().collect::<String>());
     if cleaned.is_empty() {
         None
     } else {
         Some(cleaned)
     }
+}
+
+/// F95 opening posts append store/social buttons (DLsite, Ci-en, Patreon, …) right
+/// after the developer name; the name itself is everything before the first button.
+fn clean_developer(value: &str) -> String {
+    const STORE_LINKS: [&str; 20] = [
+        "dlsite",
+        "ci-en",
+        "patreon",
+        "itch.io",
+        "discord",
+        "twitter",
+        "pixiv",
+        "fanbox",
+        "subscribestar",
+        "boosty",
+        "kickstarter",
+        "steam",
+        "website",
+        "blogspot",
+        "buy me a coffee",
+        "bluesky",
+        "gumroad",
+        "linktree",
+        "f95zone",
+        "f95",
+    ];
+    let lower = value.to_ascii_lowercase();
+    let mut cut = value.len();
+    for word in STORE_LINKS {
+        if let Some(pos) = lower.find(word) {
+            cut = cut.min(pos);
+        }
+    }
+    let mut out = value[..cut].to_string();
+    // Trailing separators left behind by the cut ("OKKSG - ", "OKKSG / ").
+    while let Some(c) = out.chars().last() {
+        if c == '-' || c == '|' || c == ',' || c == '/' || c == '–' || c == '—' || c.is_whitespace() {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// F95 renders engine/status prefixes as child badges (`<span class="p-title-prefix">`,
+/// labels, links) inside `h1.p-title-value`; only the direct text nodes are the title.
+fn f95_title(doc: &Html) -> Option<String> {
+    use scraper::node::Node;
+    let el = doc.select(&sel("h1.p-title-value")).next()?;
+    let mut text = String::new();
+    for node in el.children() {
+        if let Node::Text(t) = node.value() {
+            text.push_str(t);
+        }
+    }
+    let text = collapse_ws(&text);
+    if text.is_empty() {
+        return None;
+    }
+    // Strip the `[v1.0.4] [OKKSG]` tail.
+    let bracket = text.find('[').unwrap_or(text.len());
+    let title = text[..bracket].trim().to_string();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
+fn f95_is_junk_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "tags list" | "tag list" | "tags" | "genre" | "spoiler" | "click to reveal or hide spoiler"
+    )
+}
+
+/// Thread tags come from the tag list of the thread; wide `a[href*='tags']` matches
+/// pick up UI links such as "Tags List", so only `a.tagItem` inside a tag list counts.
+fn f95_tags(doc: &Html, post_html: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let tag_sel = sel(".js-tagList a.tagItem, .tagList a.tagItem, .js-tagList .tagItem");
+    for el in doc.select(&tag_sel) {
+        let tag = collapse_ws(&el.text().collect::<String>());
+        if tag.is_empty() || f95_is_junk_tag(&tag) {
+            continue;
+        }
+        if seen.insert(tag.to_ascii_lowercase()) {
+            out.push(tag);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // Fallback: the Genre spoiler of the opening post.
+    if let Some(idx) = post_html.find("<b>Genre</b>") {
+        let after = &post_html[idx + "<b>Genre</b>".len()..];
+        let end = after.find("</div>").unwrap_or(after.len().min(2000));
+        let frag = Html::parse_fragment(&after[..end]);
+        let text = frag.root_element().text().collect::<String>();
+        for part in text.split(|c| c == ',' || c == '\n') {
+            let tag = collapse_ws(part.trim_start_matches(|c: char| c == ':' || c.is_whitespace()));
+            if tag.is_empty() || f95_is_junk_tag(&tag) {
+                continue;
+            }
+            if seen.insert(tag.to_ascii_lowercase()) {
+                out.push(tag);
+            }
+        }
+    }
+    out
+}
+
+/// F95 stores image sources protocol-relative (`//attachments.f95zone.to/...`) or
+/// root-relative (`/attachments/...`), which the webview resolves against the app
+/// origin and fails to load. Make them absolute and drop placeholders/icons.
+fn absolutize_media_url(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() || value.starts_with("data:") || value.starts_with("blob:") {
+        return None;
+    }
+    let url = if let Some(rest) = value.strip_prefix("//") {
+        format!("https://{}", rest)
+    } else if value.starts_with('/') {
+        format!("https://f95zone.to{}", value)
+    } else if value.starts_with("http://") || value.starts_with("https://") {
+        value.to_string()
+    } else {
+        return None;
+    };
+    let lower = url.to_ascii_lowercase();
+    for junk in [
+        "smilie",
+        "/styles/",
+        "/data/avatars",
+        "/data/assets",
+        "no_image",
+        "spacer.",
+    ] {
+        if lower.contains(junk) {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+fn is_direct_image_url(url: &str) -> bool {
+    let lower = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn f95_img_src(img: &scraper::ElementRef) -> Option<String> {
+    let class = img.value().attr("class").unwrap_or("").to_ascii_lowercase();
+    if class.contains("smilie") {
+        return None;
+    }
+    // data-src/data-lazy-src hold the real file; src is often a placeholder gif.
+    for attr in ["data-src", "data-lazy-src", "src"] {
+        if let Some(value) = img.value().attr(attr) {
+            if let Some(url) = absolutize_media_url(value) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+/// Cover is the first image of the opening post, screenshots are the rest.
+/// `a.js-lbImage` may point at an attachment page, so its href is used only when it
+/// is the image file itself; otherwise the `<img>` inside the link is used.
+fn f95_media(doc: &Html) -> (Option<String>, Vec<String>) {
+    let mut urls: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Document order: the first image of the opening post is the cover, the rest are screenshots.
+    for img in doc.select(&sel(".message-body .bbWrapper img")) {
+        if let Some(url) = f95_full_img_url(&img) {
+            if seen.insert(url.clone()) {
+                urls.push(url);
+            }
+        }
+    }
+    let cover = urls.first().cloned();
+    let screenshots = urls.into_iter().skip(1).take(8).collect();
+    (cover, screenshots)
+}
+
+/// Resolve an `<img>` of the opening post to the best available file.
+/// A lightbox link around the thumbnail points at the full-size image; the lazy
+/// thumbnail path (`/thumb/foo.jpg`) is upgraded when no link is present.
+fn f95_full_img_url(img: &scraper::ElementRef) -> Option<String> {
+    let own = f95_img_src(img);
+    let mut node = img.parent();
+    while let Some(current) = node {
+        if let Some(el) = scraper::ElementRef::wrap(current) {
+            let tag = el.value().name();
+            let class = el.value().attr("class").unwrap_or("");
+            if class.split_whitespace().any(|c| c == "js-lbImage") {
+                if let Some(full) = el
+                    .value()
+                    .attr("href")
+                    .and_then(absolutize_media_url)
+                    .filter(|url| is_direct_image_url(url))
+                {
+                    return Some(full);
+                }
+                break;
+            }
+            if tag == "div" || tag == "article" || tag == "body" {
+                break;
+            }
+        }
+        node = current.parent();
+    }
+    own.map(|url| url.replace("/thumb/", "/"))
 }
 
 #[tauri::command]
@@ -1101,42 +1457,8 @@ pub async fn fetch_f95_metadata(url: String) -> Result<GameMetadata, String> {
         let doc = Html::parse_document(&body);
 
         // ── Title ────────────────────────────────────────────────────────
-        // Remove all <a class="labelLink">...</a> spans (prefix badges like RPGM, Completed)
-        // Then strip [v1.0] [Developer] brackets and trim
-        let title = {
-            // Get just the direct text nodes (not inside labelLink children)
-            let full_text: String = {
-                let s = sel("h1.p-title-value");
-                doc.select(&s)
-                    .next()
-                    .map(|el| {
-                        // Collect text of child nodes that are NOT labelLink/label-append
-                        let mut result = String::new();
-                        for node in el.children() {
-                            use scraper::node::Node;
-                            match node.value() {
-                                Node::Text(t) => result.push_str(t),
-                                Node::Element(e) => {
-                                    // Skip labelLink and label-append elements
-                                    let cls = e.attr("class").unwrap_or("");
-                                    if !cls.contains("labelLink") && !cls.contains("label-append") {
-                                        // Include text of other elements (shouldn't normally exist)
-                                        if let Some(er) = scraper::ElementRef::wrap(node) {
-                                            result.push_str(&er.text().collect::<String>());
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        result
-                    })
-                    .unwrap_or_default()
-            };
-            // Strip [v1.0] [Developer] etc.
-            let bracket_pos = full_text.find('[').unwrap_or(full_text.len());
-            full_text[..bracket_pos].trim().to_string()
-        };
+        // Engine/status prefixes are child badges inside the h1; only text nodes are the title.
+        let title = f95_title(&doc).unwrap_or_default();
 
         // ── First post HTML ───────────────────────────────────────────────
         let post_sel = sel(".message-body .bbWrapper");
@@ -1146,59 +1468,9 @@ pub async fn fetch_f95_metadata(url: String) -> Result<GameMetadata, String> {
             .map(|el| el.inner_html())
             .unwrap_or_default();
 
-        // ── Cover image ──────────────────────────────────────────────────
-        // First real attachment image in the first post
-        let cover_url = {
-            let img_sel =
-                sel(".message-body .bbWrapper .lbContainer img, .message-body .bbWrapper .bbImage");
-            doc.select(&img_sel)
-                .next()
-                .and_then(|el| {
-                    el.value()
-                        .attr("src")
-                        .or_else(|| el.value().attr("data-src"))
-                })
-                .map(|s| s.to_string())
-        };
-
-        // ── Screenshots ──────────────────────────────────────────────────
-        // Strategy: collect href from <a class="js-lbImage"> (these are full-resolution URLs)
-        // The first one may be the cover banner — we'll skip it if it matches cover_url
-        let screenshots: Vec<String> = {
-            let a_sel = sel(".message-body .bbWrapper a.js-lbImage");
-            let from_links: Vec<String> = doc
-                .select(&a_sel)
-                .filter_map(|el| el.value().attr("href").map(|s| s.to_string()))
-                .filter(|u| u.contains("attachments.f95zone.to") || u.contains("f95zone.to"))
-                .collect();
-
-            if !from_links.is_empty() {
-                // Skip the first if it's the same as the cover
-                let skip = cover_url
-                    .as_ref()
-                    .map(|c| from_links.first() == Some(c))
-                    .unwrap_or(false);
-                from_links
-                    .into_iter()
-                    .skip(if skip { 1 } else { 0 })
-                    .take(8)
-                    .collect()
-            } else {
-                // Fallback: bbImage src, deduped, skip cover, convert thumb -> full
-                let img_sel = sel(".message-body .bbWrapper .bbImage");
-                doc.select(&img_sel)
-                    .skip(1)
-                    .filter_map(|el| {
-                        let src = el
-                            .value()
-                            .attr("src")
-                            .or_else(|| el.value().attr("data-src"))?;
-                        Some(src.replace("/thumb/", "/"))
-                    })
-                    .take(8)
-                    .collect()
-            }
-        };
+        // ── Cover + screenshots ──────────────────────────────────────────
+        // Absolute URLs of real image files (cover first, then up to 8 screenshots).
+        let (cover_url, screenshots) = f95_media(&doc);
 
         // ── Overview text ────────────────────────────────────────────────
         // Extract HTML between Overview header and the next <b>Field</b>: block
@@ -1236,7 +1508,9 @@ pub async fn fetch_f95_metadata(url: String) -> Result<GameMetadata, String> {
 
         // ── Metadata fields via <b>Label</b>: pattern ────────────────────
         let version = extract_field(&post_html, "Version");
-        let developer = extract_field(&post_html, "Developer");
+        let developer = extract_field(&post_html, "Developer")
+            .map(|value| clean_developer(&value))
+            .filter(|value| !value.is_empty());
         let censored = extract_field(&post_html, "Censored");
         let os = extract_field(&post_html, "OS");
         let language = extract_field(&post_html, "Language");
@@ -1245,36 +1519,7 @@ pub async fn fetch_f95_metadata(url: String) -> Result<GameMetadata, String> {
         let last_updated = extract_field(&post_html, "Thread Updated");
 
         // ── Tags / Genre ─────────────────────────────────────────────────
-        let tags: Vec<String> = {
-            // Genre is in a spoiler, try to parse link text inside it
-            let tag_sel = sel(".js-tagList .tagItem, .p-body-pageContent a[href*='tags']");
-            let from_tags: Vec<String> = doc
-                .select(&tag_sel)
-                .map(|el| el.text().collect::<String>().trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect();
-
-            if !from_tags.is_empty() {
-                from_tags
-            } else {
-                // fallback: parse the genre spoiler
-                let genre_idx = post_html.find("<b>Genre</b>");
-                genre_idx
-                    .map(|i| {
-                        let after = &post_html[i..];
-                        let end = after.find("</div>").unwrap_or(2000.min(after.len()));
-                        let frag = Html::parse_fragment(&after[..end]);
-                        frag.root_element()
-                            .text()
-                            .collect::<String>()
-                            .split(',')
-                            .map(|t| t.trim().to_string())
-                            .filter(|t| !t.is_empty() && t != "Genre")
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
-        };
+        let tags = f95_tags(&doc, &post_html);
 
         // ── Rating ───────────────────────────────────────────────────────
         let rating = text_of(&doc, ".bratr-vote-content").map(|s| s.trim().to_string());
@@ -1666,7 +1911,7 @@ pub async fn fetch_vndb_metadata(url: String) -> Result<GameMetadata, String> {
             .build()
             .map_err(|e| format!("VNDB Client failed: {}", e))?
             .post("https://api.vndb.org/kana/vn")
-            .header("User-Agent", "LIBMALY/1.10.1")
+            .header("User-Agent", "LIBMALY/1.10.2")
             .json(&body)
             .send()
             .await
@@ -2322,7 +2567,7 @@ async fn fetch_vndb_alias_queries(query: &str) -> Vec<String> {
 
     let resp = match client
         .post("https://api.vndb.org/kana/vn")
-        .header("User-Agent", "LIBMALY/1.10.1")
+        .header("User-Agent", "LIBMALY/1.10.2")
         .json(&body)
         .send()
         .await
@@ -2784,7 +3029,7 @@ pub async fn search_suggest_links(
 
         if let Ok(resp) = client
             .post("https://api.vndb.org/kana/vn")
-            .header("User-Agent", "LIBMALY/1.10.1")
+            .header("User-Agent", "LIBMALY/1.10.2")
             .json(&body)
             .send()
             .await
@@ -3064,7 +3309,7 @@ pub async fn fetch_steamgriddb_artwork(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("LIBMALY/1.10.1 (SteamGridDB Artwork Sync)")
+        .user_agent("LIBMALY/1.10.2 (SteamGridDB Artwork Sync)")
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
@@ -4041,4 +4286,108 @@ pub async fn fetch_mobygames_metadata(url: String) -> Result<GameMetadata, Strin
     };
 
     finalize_scrape_result("mobygames", "MobyGames", &url, Ok(metadata))
+}
+
+#[cfg(test)]
+mod f95_parser_tests {
+    use super::*;
+
+    const THREAD: &str = r##"<html><body>
+<h1 class="p-title-value"><span class="p-title-prefix"><a href="/forums/games.2/?prefix_id=31" class="labelLink"><span class="label label--royalBlue">Unreal Engine</span></a><span class="label-append">&nbsp;</span></span><span class="label label--red">Completed</span> Seek In! [v1.0.4] [OKKSG]</h1>
+<span class="js-tagList"><a href="/tags/3d-game/" class="tagItem">3d game</a><a href="/tags/sci-fi/" class="tagItem">sci-fi</a></span>
+<a href="/tags/">Tags List</a>
+<div class="message-body"><div class="bbWrapper">
+<b>Release Date</b>: 2023-07-08<br>
+<b>Developer</b>: OKKSG <div class="messageHide messageHide--link"><a href="/login/">Log in or register to see links</a></div><br>
+<b>Censored</b>: Yes (Mosaics)<br>
+<b>Version</b>: 1.0.4<br>
+<a class="js-lbImage" href="//attachments.f95zone.to/2023/07/111_cover.jpg"><img src="data:image/gif;base64,R0lGOD" data-src="//attachments.f95zone.to/2023/07/111_cover.jpg" alt=""></a>
+<a class="js-lbImage" href="/attachments/222/"><img src="/attachments/222/222.png" class="bbImage"></a>
+<a class="js-lbImage" href="https://attachments.f95zone.to/2023/07/333.jpg"><img src="https://attachments.f95zone.to/2023/07/333_thumb.jpg" class="bbImage"></a>
+<img class="bbImage" src="https://f95zone.to/styles/default/xenforo/widgets/logo.png">
+</div></div></body></html>"##;
+
+    fn post_html_of(doc: &Html) -> String {
+        doc.select(&sel(".message-body .bbWrapper"))
+            .next()
+            .map(|el| el.inner_html())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn title_ignores_engine_and_status_badges() {
+        let doc = Html::parse_document(THREAD);
+        assert_eq!(f95_title(&doc).as_deref(), Some("Seek In!"));
+    }
+
+    #[test]
+    fn developer_stops_before_store_links() {
+        assert_eq!(clean_developer("OKKSG DLsite - Ci-en"), "OKKSG");
+        assert_eq!(
+            clean_developer("Adeptus Steve Patreon - Twitter - Website"),
+            "Adeptus Steve"
+        );
+        assert_eq!(clean_developer("OKKSG"), "OKKSG");
+    }
+
+    #[test]
+    fn developer_ignores_guest_login_wall() {
+        let doc = Html::parse_document(THREAD);
+        let post = post_html_of(&doc);
+        let developer = extract_field(&post, "Developer").map(|value| clean_developer(&value));
+        assert_eq!(developer.as_deref(), Some("OKKSG"));
+    }
+
+    #[test]
+    fn tags_come_from_thread_tag_list_only() {
+        let doc = Html::parse_document(THREAD);
+        let post = post_html_of(&doc);
+        assert_eq!(f95_tags(&doc, &post), vec!["3d game", "sci-fi"]);
+    }
+
+    #[test]
+    fn media_proxy_only_accepts_f95_hosts() {
+        let encoded = urlencoding::encode("https://attachments.f95zone.to/2024/12/1.jpg");
+        let uri = format!("http://libmaly-media.localhost/i?u={}", encoded);
+        assert_eq!(
+            media_target_from_uri(&uri).as_deref(),
+            Some("https://attachments.f95zone.to/2024/12/1.jpg")
+        );
+        let foreign = format!(
+            "http://libmaly-media.localhost/i?u={}",
+            urlencoding::encode("https://example.com/a.jpg")
+        );
+        assert!(media_target_from_uri(&foreign).is_none());
+    }
+
+    #[test]
+    fn thumbnail_paths_upgrade_to_full_size() {
+        let html = r##"<div class="message-body"><div class="bbWrapper">
+        <a class="js-lbImage" href="/attachments/5/"><img class="bbImage" src="data:image/svg+xml,x" data-src="https://attachments.f95zone.to/2024/12/thumb/5_ss-1.jpg"></a>
+        </div></div>"##;
+        let doc = Html::parse_document(html);
+        let (cover, screenshots) = f95_media(&doc);
+        assert_eq!(
+            cover.as_deref(),
+            Some("https://attachments.f95zone.to/2024/12/5_ss-1.jpg")
+        );
+        assert!(screenshots.is_empty());
+    }
+
+    #[test]
+    fn media_urls_are_absolute_image_files() {
+        let doc = Html::parse_document(THREAD);
+        let (cover, screenshots) = f95_media(&doc);
+        assert_eq!(
+            cover.as_deref(),
+            Some("https://attachments.f95zone.to/2023/07/111_cover.jpg")
+        );
+        assert_eq!(
+            screenshots,
+            vec![
+                "https://f95zone.to/attachments/222/222.png",
+                "https://attachments.f95zone.to/2023/07/333.jpg",
+            ]
+        );
+    }
 }

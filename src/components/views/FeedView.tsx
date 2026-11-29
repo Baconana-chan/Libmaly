@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useTranslation } from "react-i18next";
+import { mediaUrl } from "../../lib/metadata";
 
 interface FeedSource {
   url: string;
@@ -274,7 +275,7 @@ export function FeedView({
                         title={t('feed_view.open_full_size')}
                       >
                         <img
-                          src={previewMeta.screenshots?.[previewShot] || previewMeta.cover_url}
+                          src={mediaUrl(previewMeta.screenshots?.[previewShot] || previewMeta.cover_url)}
                           alt={previewMeta.title || "metadata preview"}
                           className="w-full object-contain"
                           style={{ maxHeight: "340px" }}
@@ -290,7 +291,7 @@ export function FeedView({
                             className="rounded overflow-hidden"
                             style={{ width: "90px", height: "58px", opacity: i === previewShot ? 1 : 0.55, outline: i === previewShot ? "2px solid var(--color-accent)" : "none" }}
                           >
-                            <img src={shot} alt="" className="w-full h-full object-cover" />
+                            <img src={mediaUrl(shot)} alt="" className="w-full h-full object-cover" />
                           </button>
                         ))}
                       </div>
@@ -355,7 +356,7 @@ export function FeedView({
       {previewLightboxImage && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center p-4" style={{ background: "rgba(0,0,0,0.92)" }} onClick={() => setPreviewLightboxImage(null)}>
           <div onClick={(e) => e.stopPropagation()} className="relative flex flex-col items-center max-w-full max-h-full">
-            <img src={previewLightboxImage} alt="preview full" style={{ maxWidth: "92vw", maxHeight: "84vh", objectFit: "contain", display: "block" }} className="rounded shadow-2xl" />
+            <img src={mediaUrl(previewLightboxImage)} alt="preview full" style={{ maxWidth: "92vw", maxHeight: "84vh", objectFit: "contain", display: "block" }} className="rounded shadow-2xl" />
             <button
               onClick={() => setPreviewLightboxImage(null)}
               className="mt-4 text-xs px-4 py-1.5 rounded font-semibold transition-colors"

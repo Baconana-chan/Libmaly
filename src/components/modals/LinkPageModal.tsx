@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "preact/hooks";
 import { useTranslation } from "react-i18next";
 import type { AppSettings, GameMetadata, SearchResultItem } from "../../types";
+import { mediaUrl } from "../../lib/metadata";
 
 export function LinkPageModal({
   gameName,
@@ -177,7 +178,7 @@ export function LinkPageModal({
                     onMouseEnter={e => e.currentTarget.style.background = "var(--color-bg)"}
                     onMouseLeave={e => e.currentTarget.style.background = "var(--color-panel-2)"}>
                     {s.cover_url ? (
-                      <img src={s.cover_url} alt="" className="w-10 h-10 object-cover rounded" />
+                      <img src={mediaUrl(s.cover_url)} alt="" className="w-10 h-10 object-cover rounded" />
                     ) : (
                       <div className="w-10 h-10 rounded flex items-center justify-center font-bold" style={{ background: "var(--color-panel)", color: "var(--color-accent)" }}>
                         {s.source[0]}

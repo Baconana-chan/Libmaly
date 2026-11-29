@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from "preact/hooks";
+import { mediaUrl } from "../lib/metadata";
 
 interface GameLite {
   name: string;
@@ -154,7 +155,7 @@ export function CommandPalette({
                   style={{ color: "var(--color-white)" }}
                 >
                   {metadata[g.path]?.cover_url ? (
-                    <img src={metadata[g.path].cover_url} className="w-full h-full object-cover" alt="" />
+                    <img src={mediaUrl(metadata[g.path].cover_url)} className="w-full h-full object-cover" alt="" />
                   ) : (
                     g.name.charAt(0).toUpperCase()
                   )}

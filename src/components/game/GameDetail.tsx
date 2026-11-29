@@ -1,4 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { mediaUrl } from "../../lib/metadata";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useTranslation } from "react-i18next";
 import { newAchievementItem, type GameAchievementItem } from "../../lib/gameAchievements";
@@ -810,7 +811,7 @@ export function GameDetail({
       <div className="relative flex-shrink-0 overflow-hidden" style={{ height: "240px" }}>
         {heroBg ? (
           <>
-            <img src={heroBg} alt={displayTitle} className="absolute inset-0 w-full h-full object-cover transition-all duration-1000" style={{ filter: glassStyle.filter, transform: "scale(1.05)" }} />
+            <img src={mediaUrl(heroBg)} alt={displayTitle} className="absolute inset-0 w-full h-full object-cover transition-all duration-1000" style={{ filter: glassStyle.filter, transform: "scale(1.05)" }} />
             <div className="absolute inset-0 transition-all duration-1000" style={{ backdropFilter: `blur(${glassStyle.blur})`, background: glassStyle.overlay }} />
             <div className="absolute inset-0 transition-all duration-1000" style={{ boxShadow: `inset 0 0 120px ${glassStyle.glow}` }} />
           </>
@@ -1293,13 +1294,13 @@ export function GameDetail({
                     className="block w-full"
                     title="Open full size"
                   >
-                    <img src={shots[activeShot]} alt="screenshot" className="w-full object-contain" style={{ maxHeight: "240px" }} />
+                    <img src={mediaUrl(shots[activeShot])} alt="screenshot" className="w-full object-contain" style={{ maxHeight: "240px" }} />
                   </button>
                 </div>
                 <div className="flex gap-2 flex-wrap">
                   {shots.map((s, i) => (
                     <button key={i} onClick={() => setActiveShot(i)} className="rounded overflow-hidden flex-shrink-0" style={{ width: "78px", height: "50px", opacity: i === activeShot ? 1 : 0.5, outline: i === activeShot ? "2px solid var(--color-accent)" : "none" }}>
-                      <img src={s} alt="" className="w-full h-full object-cover" />
+                      <img src={mediaUrl(s)} alt="" className="w-full h-full object-cover" />
                     </button>
                   ))}
                 </div>
@@ -1974,7 +1975,7 @@ export function GameDetail({
         >
           <div onClick={(e) => e.stopPropagation()} className="relative flex flex-col items-center max-w-full max-h-full">
             <img
-              src={metaLightboxShot}
+              src={mediaUrl(metaLightboxShot)}
               alt="metadata screenshot"
               style={{ maxWidth: "92vw", maxHeight: "84vh", objectFit: "contain", display: "block" }}
               className="rounded shadow-2xl"

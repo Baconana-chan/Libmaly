@@ -90,7 +90,7 @@ import {
 } from "./lib/helpers";
 import { getSyncProviderLabel, isAutoBackupProvider, syncCompleteOAuthCallback, syncGetConfig, syncUpload, type SyncSaveBackupResult } from "./lib/sync";
 import {
-  invokeMetadataForUrl, invokeMetadataBySource,
+  invokeMetadataForUrl, invokeMetadataBySource, mediaUrl,
   isNonEmptyMetadataString,
   normalizeMetadataSnapshot, metadataSnapshotsFromMeta,
   mergeMetadataSnapshots, mergeMetadataWithSnapshot,
@@ -5963,14 +5963,14 @@ export default function App() {
                       )}
                       {viewMode === "compact" ? (
                         <div className="w-5 h-5 rounded flex-shrink-0 overflow-hidden relative" style={{ background: heroGradient(game.name) }}>
-                          {coverSrc ? <img src={coverSrc} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center font-bold text-white" style={{ fontSize: "9px" }}>{name.charAt(0).toUpperCase()}</div>}
+                          {coverSrc ? <img src={mediaUrl(coverSrc)} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center font-bold text-white" style={{ fontSize: "9px" }}>{name.charAt(0).toUpperCase()}</div>}
                           <NsfwOverlay gamePath={activeGroupGame.path} meta={m} appSettings={appSettings} revealed={revealedNsfw} onReveal={revealNsfwPath} small={true} />
                         </div>
                       ) : (
                         <div className="w-9 h-9 rounded flex-shrink-0 overflow-hidden relative"
                           style={{ background: (!coverSrc && syncState === "syncing") ? "var(--color-border-soft)" : heroGradient(game.name) }}>
                           {coverSrc
-                            ? <img src={coverSrc} alt="" className="w-full h-full object-cover" />
+                            ? <img src={mediaUrl(coverSrc)} alt="" className="w-full h-full object-cover" />
                             : syncState === "syncing"
                               ? <div className="w-full h-full animate-pulse bg-[var(--color-border)]" />
                               : <div className="w-full h-full flex items-center justify-center text-sm font-bold text-white">
@@ -6251,7 +6251,7 @@ export default function App() {
                   <button key={card.id} onClick={() => openGameView(activeGroupGame)} className="flex flex-col gap-2 group text-left relative transition-transform hover:scale-105">
                     <div className="aspect-[2/3] w-full bg-[var(--color-panel)] rounded-lg overflow-hidden border border-[var(--color-border)] group-hover:border-[var(--color-accent)] relative shadow-lg">
                       {cover ? (
-                        <img src={cover} className="w-full h-full object-cover" alt="" />
+                        <img src={mediaUrl(cover)} className="w-full h-full object-cover" alt="" />
                       ) : syncState === "syncing" ? (
                         <div className="w-full h-full animate-pulse bg-[var(--color-border)]" />
                       ) : (

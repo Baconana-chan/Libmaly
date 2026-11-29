@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.10.2 - 2026-11-28
+
+### 🐛 Fixes
+- **F95zone sign-in** — the site now guards its login form with a Cloudflare Turnstile challenge, so the background form POST was answered with its generic "Oops! We ran into some problems" page and every attempt ended as "Login failed - check credentials". Sign-in now opens the real form in a webview window: the challenge is solved there, and as soon as the `xf_user` cookie appears the whole f95zone session is copied into the cookie jar the scrapers use and persisted to the vault, so it survives restarts. `f95_is_logged_in` short-circuits on that stored session instead of hitting the homepage on every check, and the old `f95_login` command now reports the browser-check requirement explicitly instead of returning a silent `false`.
+- **F95zone metadata fields** — the thread scraper read the whole `h1`, so the engine/status badges rendered as child elements leaked into the title (`Unreal Engine Completed Seek In!`); it now uses only the h1's text nodes. The developer field kept the store/social buttons that follow the name (`OKKSG DLsite - Ci-en`) and the guest-only "log in to see links" wall; both are trimmed, so the name alone is stored. Tags no longer pick up the site's `Tags List` link: only `a.tagItem` of the thread tag list (or the Genre spoiler) is used. Cover and screenshots are now built from the actual image files with absolute URLs — F95 serves protocol-relative/root-relative paths and `data:` placeholders, and lightbox links may point at attachment pages, which the webview rendered as broken images. The first image of the opening post is the cover again, and lightbox thumbnails are upgraded to their full-size file.
+- **Window controls work** — the title-bar minimize, maximize and close buttons did nothing: the main window's capability only granted read-only window permissions, and the frontend call was rejected and swallowed by `.catch(() => {})`. The buttons now have `core:window:allow-minimize/maximize/unmaximize/close`, title-bar dragging gets `allow-start-dragging`, and closing the main window exits the launcher instead of hiding it in the tray.
+- **F95zone covers and screenshots render again** — WebView2 rejects `attachments.f95zone.to` with `net::ERR_CERTIFICATE_TRANSPARENCY_REQUIRED` (the CDN certificate fails Certificate Transparency), even though the same URL loads in a browser. F95 images are now fetched by the Rust side over a small `libmaly-media` protocol and served from the app's own origin, so covers, screenshots and lightbox previews display again without re-fetching metadata.
+
 ## 1.10.1 - 2026-07-03
 - New Stats "Goal-based play tracking"
 - Update Linux dependency from libwebkit2gtk-4.1-devel to webkit2gtk4.1-devel
